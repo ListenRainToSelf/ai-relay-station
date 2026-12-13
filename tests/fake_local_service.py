@@ -119,8 +119,11 @@ def write_service(base: Path) -> FakeService:
     python = sys.executable
     if sys.platform == "win32":
         launcher = base / "start.bat"
+        # bat 必须按系统 ANSI 代码页写（中文系统即 GBK）：cmd.exe 用 OEM 代码页
+        # 解析批处理，UTF-8 编码的中文路径（本项目路径就带中文）会被撕成乱码，
+        # 表现成「服务一直拉不起来」。这也是 README 里对启动脚本只准 ASCII 的原因。
         launcher.write_text(
-            BAT_LAUNCHER.format(python=python, port_a=port_a, port_b=port_b), encoding="utf-8"
+            BAT_LAUNCHER.format(python=python, port_a=port_a, port_b=port_b), encoding="mbcs"
         )
     else:
         launcher = base / "start.sh"

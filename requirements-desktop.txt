@@ -4,6 +4,8 @@
 pystray>=0.19      # 托盘图标
 pillow>=10.0       # 生成托盘图标
 
-# 可选：装了就用内嵌 WebView 窗口，不装则回退到 Edge/Chrome 的 --app 独立窗口。
-# Windows 上 pywebview 需要 pythonnet，如安装失败可直接跳过。
-# pywebview>=5.0
+# 内嵌 WebView 窗口（WebView2 / EdgeChromium 渲染）。
+# 装了就走真正的桌面窗口（暗色首帧、独立任务栏图标）；没装则回退到
+# Edge/Chrome 的 --app 独立窗口。Windows 上依赖 pythonnet，安装失败
+# 也不影响其余功能（网关会自动降级）。
+pywebview>=5.0

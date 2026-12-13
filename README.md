@@ -6,7 +6,7 @@
 - **对外**：只暴露 OpenAI 兼容协议 `/v1/chat/completions`（含流式），客户端不用改代码。
 - **对内**：OpenAI / DeepSeek、Anthropic Claude、Google Gemini 三套协议归一化成同一批「渠道」，可按优先级与权重调度、故障自动切换。
 - **两层解耦**：上游厂商密钥（渠道层）与发给客户端的本地密钥（Key 层）互不相干，本地 Key 有独立的配额、限速、模型授权与账本。
-- **两种形态**：Windows 上托盘常驻 + 独立控制台窗口；Linux NAS 上无头常驻（systemd / Docker）。
+- **两种形态**：Windows 上托盘常驻 + 独立控制台窗口（exe 开箱即用）；Linux NAS 上无头常驻（systemd / Docker）。
 
 ---
 
@@ -51,13 +51,21 @@
 | 模型别名 | `claude-4 → claude-sonnet-4-5-20250929`，支持 `claude-*` 通配与兜底别名，客户端只见别名 |
 | 设置中心 | 网络 / 网关 / 限流 / 监控 / 余额 / 路由 / 计价 / 日志 / 安全 / 界面 共 10 组带类型校验的设置项，落 SQLite |
 | 热重绑定 | 服务 IP 与端口在控制台改完即生效——进程内宿主会优雅停掉旧监听、在新端口重启，不退出进程 |
-| 两种部署 | Windows：托盘 + 控制台独立窗口（pywebview 或 Edge/Chrome `--app`）；Linux NAS：systemd / Docker 无头 |
+| 两种部署 | Windows：托盘 + 控制台独立窗口（WebView2 内嵌窗口，缺失时降级 Edge/Chrome `--app`）；Linux NAS：systemd / Docker 无头 |
 
 ---
 
 ## 快速开始
 
 ### Windows（桌面常驻）
+
+**方式一：直接用打包好的 exe（推荐给使用者）**
+
+双击 `dist\Airelay\Airelay.exe` 即可：托盘图标 + 控制台窗口自动拉起，数据落在
+`%LOCALAPPDATA%\airelay`，卸载就是删目录。自己从源码构建见
+[打包 Windows exe](#打包-windows-exe)，给终端用户的说明见根目录 `使用说明.txt`。
+
+**方式二：源码运行**
 
 ```powershell
 git clone <本仓库> airelay ; cd airelay
@@ -178,6 +186,40 @@ for chunk in client.chat.completions.create(
 
 ---
 
+## 打包 Windows exe
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\build-windows-exe.ps1
+```
+
+脚本幂等（建 venv → 装依赖 → 生成图标 → PyInstaller → 组装发布目录），产出
+`dist\Airelay\Airelay.exe` 与可直接分发的 `dist\Airelay-windows-x64-<版本>.zip`。
+要点：
+
+- **单目录模式而非 onefile**：托盘常驻软件冷启动快；「主进程 + 窗口子进程」的双实例
+  形态不会解压两份 bundle；自解压壳是杀软误报重灾区，单目录 + 明文版本信息能显著降低误判。
+- **控制台窗口的渲染形态三级降级**（`desktop/window.py`）：
+  1. **pywebview + WebView2（EdgeChromium）**——真正的桌面窗口：独立任务栏图标、无地址栏、
+     与浏览器会话隔离；窗口底色与控制台同色（`#0d1117`）+ 页面就绪前有品牌加载页，不闪白。
+     运行时缺失时通过注册表探明后**直接跳过**，绝不静默掉进 IE 内核把现代 CSS 渲染崩；
+  2. 系统 Edge/Chrome 的 `--app` 独立窗口（独立 profile）；
+  3. 默认浏览器普通标签页。
+- **冻结模式窗口子进程**：exe 里不能再 `python -m airelay.desktop.window`，
+  `desktop/app.py` 会改用 `Airelay.exe --open-console` 复用同一个可执行文件；窗口进程日志
+  落在数据目录 `logs\airelay-window.log`，发行版排障不瞎猜。
+- **窗口复用即聚焦**：托盘点「打开控制台」时窗口若已存在，会最小化还原 + 置前
+  （Win32 `SwitchToThisWindow`），而不是只记一条「已复用」日志。
+- **exe 无黑控制台**（console=False）：诊断走数据目录 `logs\airelay.log`；
+  `--doctor` / `--print-token` 在无控制台形态下自动把结果写进文件日志。
+- **双击误操作有兜底**：重复双击 exe 不会抢端口报错——单实例互斥（named mutex）+
+  端口 `/healthz` 探测双重识别「已有实例在跑」，调出其控制台窗口并弹窗提示后干净退出。
+- 应用图标由 `scripts/make_icon.py` 从托盘同一套矢量绘制生成（`assets/airelay.ico`），
+  exe / 标题栏 / 安装包观感一致；Windows PE 版本信息（产品名/版本/版权）在
+  `packaging/version_info.txt`，与 `airelay/version.py` 保持同版本。
+- 代码签名与自动更新仍不在范围：分发前可自行用自签/证书对 exe 签名，避免 SmartScreen 提示。
+
+---
+
 ## 架构
 
 系统是「单进程宿主 + 内嵌 HTTP 服务 + 静态控制台」的分层结构，对外分成三个面，互不干扰：
@@ -249,6 +291,8 @@ docs/NAS部署.md          群晖/威联通/反代/SQLite 落盘的专项说明
 | `scripts/seed_demo.py` | 起本地假上游 + 播种演示数据，用于手工点控制台 |
 | `scripts/install-linux.sh` | Linux / NAS 一键安装（建用户、venv、systemd） |
 | `scripts/install-windows.ps1` | Windows 一键安装（venv、自检、启动脚本、开机自启） |
+| `scripts/build-windows-exe.ps1` | Windows 桌面版打包（venv → 依赖 → 图标 → PyInstaller → 发布目录/zip） |
+| `scripts/make_icon.py` | 从托盘同一套矢量绘制生成应用图标 `assets/airelay.ico` |
 
 ```bash
 # 批量接入（规格文件含密钥，记得别提交）

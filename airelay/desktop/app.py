@@ -14,8 +14,9 @@ import time
 
 from ..context import AppContext, MODE_DESKTOP
 from ..host import AppHost
+from ..version import APP_NAME
 from .tray import TrayController, tray_available
-from .window import open_console
+from .window import focus_console_window, open_console
 
 log = logging.getLogger(__name__)
 
@@ -42,6 +43,13 @@ class DesktopApp:
     # ------------------------------------------------------------------ 运行
     def run(self) -> int:
         if not self.host.start(wait=True, timeout=25):
+            if self._existing_instance_serving():
+                # 端口后面已经是本网关的一个实例（用户自己早先启动的）：
+                # 调出它的控制台并友好退出，而不是丢一条只有日志里才有的错误
+                log.info("检测到已有实例在 %s 上运行，调出其控制台后退出", self.ctx.base_url())
+                focus_console_window()
+                self._notify_already_running()
+                return 0
             message = self.host.bind_error or (
                 "服务启动超时（25s 内没起来）。宿主线程的异常已写入日志，"
                 "可查看数据目录 logs/airelay.log 里的「HTTP 宿主线程异常退出」"
@@ -92,6 +100,43 @@ class DesktopApp:
         self._quit_event.set()
         self.shutdown()
 
+    def _existing_instance_serving(self) -> bool:
+        """端口占用者是不是「另一个本网关实例」。
+
+        绑定失败只说明端口被占，占的可能是别的软件；对配置端口发一次
+        /healthz，应答带 version 字段才认定是本网关，避免把恰好在同端口
+        的其它服务误当自己。
+        """
+        import httpx
+
+        host = self.ctx.host or "127.0.0.1"
+        if host in ("0.0.0.0", "::"):
+            host = "127.0.0.1"
+        url = f"http://{host}:{self.ctx.port}/healthz"
+        try:
+            response = httpx.get(url, timeout=3.0)
+            payload = response.json()
+            return response.status_code == 200 and "version" in payload
+        except Exception:
+            return False
+
+    def _notify_already_running(self) -> None:
+        if getattr(sys, "frozen", False):
+            try:
+                import ctypes
+
+                ctypes.windll.user32.MessageBoxW(
+                    None,
+                    f"{APP_NAME} 已在运行（{self.ctx.base_url()}），"
+                    "已尝试为你调出其控制台窗口。",
+                    APP_NAME,
+                    0x40,
+                )
+                return
+            except Exception:
+                log.debug("弹窗提示失败", exc_info=True)
+        log.info("%s 已在运行，本次启动退出。", APP_NAME)
+
     # ------------------------------------------------------------------ 窗口
     def open_console_window(self) -> None:
         url = f"{self.ctx.base_url()}/admin"
@@ -102,15 +147,7 @@ class DesktopApp:
             return
         try:
             self._window_process = subprocess.Popen(
-                [
-                    sys.executable,
-                    "-m",
-                    "airelay.desktop.window",
-                    "--url",
-                    url,
-                    "--profile-dir",
-                    str(profile),
-                ],
+                self._window_command(url, profile),
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
@@ -121,8 +158,38 @@ class DesktopApp:
         mode = open_console(url, profile_dir=profile)
         log.info("控制台已打开（%s）：%s", mode, url)
 
+    def _window_command(self, url: str, profile) -> list[str]:
+        """窗口子进程的命令行。
+
+        冻结成 exe 后 `sys.executable` 就是自己，不再支持 `-m airelay...`；
+        改用 `__main__.py` 里预留的隐藏开关 `--open-console` 复用同一个 exe
+        当窗口子进程，并把日志落到数据目录，方便发行版排障。
+        """
+        if getattr(sys, "frozen", False):
+            return [
+                sys.executable,
+                "--open-console",
+                "--url",
+                url,
+                "--profile-dir",
+                str(profile),
+                "--log-file",
+                str(self.ctx.paths.log_dir / "airelay-window.log"),
+            ]
+        return [
+            sys.executable,
+            "-m",
+            "airelay.desktop.window",
+            "--url",
+            url,
+            "--profile-dir",
+            str(profile),
+        ]
+
     def _focus_existing(self) -> None:
-        log.info("控制台窗口已在运行，已复用：%s", self.ctx.base_url())
+        # 复用窗口进程的同时把窗口拉回前台（最小化时还原），而不是只记一条日志
+        if not focus_console_window():
+            log.info("控制台窗口已在运行，已复用：%s", self.ctx.base_url())
 
     # ------------------------------------------------------------------ 收尾
     def shutdown(self) -> None:

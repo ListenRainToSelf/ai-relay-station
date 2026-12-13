@@ -214,16 +214,67 @@ def run_doctor(paths: AppPaths, settings: SettingsService) -> int:
             failed += 1
         suffix = f"  {detail}" if detail else ""
         print(f"  {mark} {name.ljust(width)}{suffix}")
+        if is_headless():
+            # 打包成窗口化 exe 后 print 看不见，自检结果同样落到文件日志
+            log.info("自检 %s：%s %s", "通过" if ok else "失败", name, detail)
     print("-" * (width + 30))
     print(f"  通过 {len(checks) - failed}/{len(checks)}\n")
+    if is_headless():
+        log.info("环境自检完成：通过 %d/%d", len(checks) - failed, len(checks))
     return 0 if failed == 0 else 1
+
+
+def _gate_double_click_instance(args: argparse.Namespace) -> bool:
+    """双击 exe 双实例守门：已有实例在跑时调出它的控制台，然后退出。
+
+    托盘软件最常见的误操作就是再双击一次图标——不拦的话第二个实例会
+    抢 8000 端口失败，用户看到的却是一闪而过的进程和一条没人看的日志。
+    只拦「裸双击」形态（打包版 + 桌面模式 + 未给任何高级参数），
+    带 --port / --data-dir 的调用属于高级用法，放行。
+    返回 True 表示本次启动已被拦下。
+    """
+    if not (getattr(sys, "frozen", False) and sys.platform == "win32"):
+        return False
+    if args.mode not in ("auto", MODE_DESKTOP) or args.data_dir or args.host or args.port:
+        return False
+    import ctypes
+
+    ERROR_ALREADY_EXISTS = 183
+    ctypes.windll.kernel32.CreateMutexW(None, False, "Local\\airelay-single-instance")
+    if ctypes.windll.kernel32.GetLastError() != ERROR_ALREADY_EXISTS:
+        return False
+    from .desktop.window import WINDOW_TITLE, focus_console_window
+
+    focus_console_window()
+    ctypes.windll.user32.MessageBoxW(
+        None,
+        f"{APP_NAME} 已在运行，已为你调出控制台窗口。\n"
+        f"托盘图标（屏幕右下角）可打开控制台、复制网关地址与退出。",
+        WINDOW_TITLE,
+        0x40,  # MB_ICONINFORMATION，置顶提示
+    )
+    return True
 
 
 def main(argv: list[str] | None = None) -> int:
     # 必须最先做：pythonw / 无控制台时 sys.stdout 是 None，很多库（含 uvicorn 的
     # 日志格式化器）会直接崩，现象是「服务启动超时」而看不出原因。
     ensure_console_streams()
+
+    # 隐藏开关（desktop.app 冻结后专用）：打包成 exe 时窗口子进程复用同一个可执行
+    # 文件——此时不能再走 `-m airelay.desktop.window`，改由这个开关把参数原样
+    # 转交给 desktop.window 的入口。放在常规解析之前，避免 argparse 不认。
+    raw_args = list(sys.argv[1:] if argv is None else argv)
+    if "--open-console" in raw_args:
+        from .desktop.window import main as open_window_main
+
+        return open_window_main([a for a in raw_args if a != "--open-console"])
+
     args = build_parser().parse_args(argv)
+
+    if _gate_double_click_instance(args):
+        return 0
+
 
     if args.version:
         print(__version__)
@@ -237,6 +288,11 @@ def main(argv: list[str] | None = None) -> int:
     secrets = load_or_create_secrets(paths.data_dir, rotate_admin_token=args.rotate_token)
     if args.print_token:
         print(secrets.admin_token)
+        if is_headless():
+            # 窗口化 exe（打包版）没有可见的控制台，print 是无声的；
+            # 把令牌落进文件日志，用户才能拿到它
+            setup_logging("INFO", paths.log_dir)
+            log.info("管理员令牌（--print-token）：%s", secrets.admin_token)
         return 0
 
     settings = SettingsService()
@@ -254,6 +310,7 @@ def main(argv: list[str] | None = None) -> int:
         settings.set_overrides(overrides)
 
     if args.doctor:
+        setup_logging(settings.get_str("logs.level", "INFO"), paths.log_dir)
         return run_doctor(paths, settings)
 
     mode = resolve_mode(args.mode)
